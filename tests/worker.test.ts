@@ -547,6 +547,122 @@ test("member Stop aborts pending inference without a publication or failure writ
   }
 });
 
+// Wall time is intentional: exercise the real worker and provider transport,
+// not a fake clock or an injected immediate timeout. The model peer is local.
+for (const stop of [false, true]) {
+  test(
+    `research crosses 25s at the worker gateway: ${stop ? "Stop" : "reply"}`,
+    { timeout: 65000 },
+    async (t) => {
+      const { openProfileGateway } = await import("../src/sandbox/gateway.js");
+      const { workerGatewayOptions } = await import(
+        "../src/runtime/isolatedInvocation.js"
+      );
+      const f = await fixture({ leaseMs: 300000 });
+      const home = await mkdtemp(tmpdir() + "/research-gateway-");
+      const stages: string[] = [];
+      let entered = 0,
+        held = 0,
+        remaining = 0,
+        requests = 0;
+      const provider = createServer(async (req, res) => {
+        for await (const _ of req) {
+        }
+        requests++;
+        entered = performance.now();
+        const timer = setTimeout(() => {
+          held = performance.now() - entered;
+          if (stop) {
+            f.current.status = "cancelled";
+            f.current.lease_generation++;
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: "Synthetic research answer",
+                    },
+                    finish_reason: "stop",
+                  },
+                ],
+              }),
+            );
+          }
+        }, 26000);
+        res.once("close", () => clearTimeout(timer));
+      });
+      try {
+        await new Promise<void>((r) => provider.listen(0, "127.0.0.1", r));
+        const store = new Store(home);
+        await store.init();
+        await store.save({
+          ...store.publicConfig(),
+          provider: {
+            baseUrl: `http://127.0.0.1:${(provider.address() as any).port}/v1`,
+            model: "fixture",
+          },
+          apiKey: "synthetic-provider-key",
+        });
+        f.enqueue("Synthetic research question");
+        f.current.timeout_at = new Date(Date.now() + 300000).toISOString();
+        f.current.member_stop_supported = true;
+        const worker = new Worker({
+          origin: f.origin,
+          token: "synthetic-token",
+          system: "Coach",
+          complete: async (message, signal, prompt, tools, ref, budget) => {
+            remaining = budget!.deadlineAt! - Date.now();
+            const gateway = await openProfileGateway(
+              store,
+              signal,
+              workerGatewayOptions(store, {
+                prompt,
+                tools,
+                ref,
+                budget,
+                onDiagnostic: (e) => stages.push(e.stage),
+              }),
+            );
+            try {
+              const result = await gateway.handle({
+                kind: "provider",
+                body: {
+                  model: "fixture",
+                  messages: [{ role: "user", content: message }],
+                  stream: false,
+                },
+              });
+              return JSON.parse(result.body).choices[0].message.content;
+            } finally {
+              await gateway.close();
+            }
+          },
+        });
+        await worker.pollOnce();
+        assert.equal(requests, 1);
+        assert.ok(remaining > 260000 && remaining <= 270000);
+        assert.ok(held > 25000);
+        assert.ok(stages.includes("provider-dispatch"));
+        assert.equal(f.publications, stop ? 0 : 1);
+        assert.equal(f.current.status, stop ? "cancelled" : "completed");
+        assert.ok(!f.calls.includes("coach_fail_request"));
+        if (!stop) assert.equal(f.history[1].text, "Synthetic research answer");
+        t.diagnostic(
+          `provider held ${Math.round(held)}ms; settled ${Math.round(performance.now() - entered)}ms after dispatch; worker remaining ${remaining}ms; replies ${f.publications}`,
+        );
+      } finally {
+        provider.closeAllConnections();
+        await new Promise((r) => provider.close(r));
+        await f.close();
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+}
+
 test("main-chat research has a minutes-scale aggregate deadline and explicit shorter modelMs still wins", async () => {
   const f = await fixture({ leaseMs: 300000 });
   const original = AbortSignal.timeout;

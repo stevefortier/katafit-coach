@@ -121,6 +121,7 @@ export function isolatedWorkerCompletion(
           ...(budget?.images?.length ? { images: budget.images } : {}),
           signal,
           cycleMs,
+          deadlineAt: budget?.deadlineAt,
         }),
       );
       signal.throwIfAborted();
