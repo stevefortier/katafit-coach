@@ -95,7 +95,7 @@ export function isolatedWorkerCompletion(
       return runtime;
     });
     const cycleMs = Math.min(
-      100000,
+      270000,
       (budget?.deadlineAt ?? Date.now() + 100000) - Date.now(),
     );
     if (!(cycleMs > 0)) throw new Error("LEASE_EXPIRED");

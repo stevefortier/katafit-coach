@@ -1,5 +1,7 @@
 # Kata.fit Coach — standalone pilot
 
+Member chat research can use several minutes across bounded calls. The earlier of the granted lease and request expiry always wins; shorter configured budgets remain effective.
+
 A local Node service with a browser studio for your Kata.fit connection, an explicit model provider, and saved coaching persona configs. No Hermes or OpenClaw dependency. One installation, one credential-authorized personal or Dojo scope. The background worker has no shell/filesystem tools or proactive scheduler. Native Operator Pi has an isolated ephemeral workspace and backend-authorized capabilities, never host access.
 
 **Single-user pilot, not production-certified.** Negotiated v2 adds request-scoped read tools and opt-in original-image input; v1 remains text-only. Packed v2 proof uses real Pi, final-backend MCP and disposable MongoDB with synthetic users/storage. Bounded request-local media handles now avoid copying long backend references. The full-five-grant deterministic four-turn proof and one authorized live vision attempt both pass without increasing budgets or narrowing consent: the live model retrieved the original image and identified its color, with exact canonical reply persistence. Earlier failed runs remain documented. Independent review of this runtime delta is still required; PR #2 remains draft. No customer data or production Kata.fit credentials were used. See [request data access and proof](docs/request-data-access.md) and [bounded live results and limits](docs/evidence/data-final-integration.md).

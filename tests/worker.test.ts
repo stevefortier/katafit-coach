@@ -520,8 +520,35 @@ test("real wire claim/context/persist/followup and restart deduplicate with cano
   }
 });
 
-test("main-chat default inference timeout is 100s and explicit shorter modelMs still wins", async () => {
+test("member Stop aborts pending inference without a publication or failure write", async () => {
   const f = await fixture();
+  try {
+    f.enqueue("Research");
+    f.current.member_stop_supported = true;
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      modelMs: 10000,
+      complete: async (_context, signal) => {
+        f.current.status = "cancelled";
+        f.current.lease_generation++;
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        return "Do not publish";
+      },
+    });
+    await worker.pollOnce();
+    assert.equal(f.publications, 0);
+    assert.ok(!f.calls.includes("coach_fail_request"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("main-chat research has a minutes-scale aggregate deadline and explicit shorter modelMs still wins", async () => {
+  const f = await fixture({ leaseMs: 300000 });
   const original = AbortSignal.timeout;
   const seen: number[] = [];
   AbortSignal.timeout = ((ms: number) => {
@@ -539,7 +566,7 @@ test("main-chat default inference timeout is 100s and explicit shorter modelMs s
       });
     f.enqueue("Default budget");
     await make().pollOnce();
-    assert.ok(seen.some((ms) => ms > 99000 && ms <= 100000));
+    assert.ok(seen.some((ms) => ms > 150000 && ms <= 270000));
     seen.length = 0;
     f.enqueue("Short override");
     await make(1000).pollOnce();

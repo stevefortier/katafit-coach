@@ -1328,6 +1328,8 @@ export class Worker {
       });
     let modelSignal: AbortSignal | undefined;
     let inferenceStarted = false;
+    let memberStopped = false;
+    let stopWatching: (() => void) | undefined;
     let taskAttempt = false;
     let fence: any;
     let deadline = 0;
@@ -1439,7 +1441,7 @@ export class Worker {
         !!this.options.actionLedger?.snapshot &&
         !!this.options.integrationDirectory;
       const { request } = await c.call("coach_claim_request", {
-        lease_seconds: 120,
+        lease_seconds: 300,
         ...(taskPlane.capability
           ? {
               capability_protocols: [
@@ -1504,7 +1506,7 @@ export class Worker {
       )
         throw new Error("CONTEXT_REJECTED");
       const ms = Math.min(
-        this.options.modelMs ?? 100000,
+        this.options.modelMs ?? 270000,
         deadline - Date.now() - 10000,
       );
       if (ms <= 0) throw new Error("LEASE_EXPIRED");
@@ -1513,6 +1515,40 @@ export class Worker {
       const terminal = new AbortController();
       modelSignal = AbortSignal.any([signal, timeout, terminal.signal]);
       const inferenceSignal = modelSignal;
+      if (request.member_stop_supported === true) {
+        // Older backends do not advertise this exact-ID status filter. Never
+        // infer cancellation from a missing row or an unavailable status read.
+        const watch = new AbortController();
+        const watchSignal = AbortSignal.any([watch.signal, inferenceSignal]);
+        stopWatching = () => watch.abort();
+        const reader = c.withSignal(watchSignal);
+        void (async () => {
+          while (!watchSignal.aborted) {
+            await sleep(5000, undefined, { signal: watchSignal });
+            try {
+              const result = await reader.call(
+                "coach_list_requests",
+                { request_id: request.id, statuses: ["cancelled"], limit: 1 },
+                Math.min(3000, budget()),
+              );
+              if (
+                !watchSignal.aborted &&
+                result.requests?.some(
+                  (row: any) =>
+                    row.id === request.id &&
+                    row.status === "cancelled" &&
+                    row.lease_generation === request.lease_generation + 1,
+                )
+              ) {
+                memberStopped = true;
+                terminal.abort();
+              }
+            } catch {
+              /* Publication remains independently fenced. */
+            }
+          }
+        })().catch(() => {});
+      }
       const reads = await bounded(
         () =>
           discoverReads(
@@ -1711,6 +1747,7 @@ export class Worker {
         fenceOpen = false;
       });
       modelSignal.throwIfAborted();
+      stopWatching?.();
       budget();
       if (
         typeof text !== "string" ||
@@ -1755,6 +1792,11 @@ export class Worker {
       stage("reply-persisted");
     } catch (error) {
       this.discovered = undefined;
+      if (memberStopped && !publishing) {
+        this.update("idle");
+        stage("cancelled");
+        return;
+      }
       const failure = publishing
         ? new SafeError("DELIVERY_UNVERIFIED")
         : signal.aborted
@@ -1812,6 +1854,7 @@ export class Worker {
       }
       throw failure;
     } finally {
+      stopWatching?.();
       disposeReads?.();
     }
   }
