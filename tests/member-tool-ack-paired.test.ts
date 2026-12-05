@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdir, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { Worker } from "../dist/worker/runner.js";
+import { Store } from "../dist/config/store.js";
+import { openProfileGateway } from "../dist/sandbox/gateway.js";
+import { workerGatewayOptions } from "../dist/runtime/isolatedInvocation.js";
+import { tmpdir } from "node:os";
 import { complete } from "../dist/runtime/piAdapter.js";
 import {
   closeServer,
@@ -19,8 +23,9 @@ import {
 // replica-set backend. Optional actual member UI bundle uses authenticated
 // routes, not injected conversation rows. Tool responses are held at transport.
 const build = process.env.KATAFIT_MEMBER_UI_BUILD;
+const gatewayMode = process.env.KATAFIT_ACK_GATEWAY === "1";
 const evidence = process.env.KATAFIT_ACK_EVIDENCE;
-const ACK = "I’m checking that for you. This may take a moment.";
+const ACK = "I’m working on that. This may take a moment.";
 const gate = () => {
   let release!: () => void;
   return {
@@ -60,6 +65,12 @@ test(
     process.env.NODE_ENV = "test";
     const b = await startBackend();
     const { db, service, ObjectId } = b;
+    // Replace the shared fixture's socket stub with the actual authenticated
+    // loopback WebSocket server. The browser bridge mirrors Activities' event.
+    const wsPath = b.require.resolve("./core/websocket");
+    delete b.require.cache[wsPath];
+    const sockets = b.require("./core/websocket");
+    sockets.init(b.server);
     const llm = b.require.resolve("./core/llm");
     b.require.cache[llm] = {
       id: llm,
@@ -178,7 +189,11 @@ test(
         await firstTurn.promise;
         inFirstTurn = false;
       }
-      if (question.startsWith("Tool") || question.startsWith("Cancel")) {
+      if (
+        question.startsWith("Tool") ||
+        question.startsWith("Cancel") ||
+        question.startsWith("Fast")
+      ) {
         if (!results)
           return { tool: "coach_read_profile", args: {}, id: "profile" };
         if (results === 1 && question.startsWith("Tool"))
@@ -186,6 +201,19 @@ test(
       }
       return `Final answer: ${question}`;
     });
+    const home = await mkdtemp(tmpdir() + "/ack-gateway-");
+    const store = new Store(home);
+    await store.init();
+    await store.save({
+      ...store.publicConfig(),
+      provider: {
+        baseUrl: provider.origin + "/v1",
+        model: "synthetic",
+      },
+      apiKey: "synthetic-key",
+    });
+    let gatewaySelections = 0;
+    let gatewayRejectedSelections = 0;
     let activeSignal: AbortSignal | undefined;
     const worker = new Worker({
       origin: hopOrigin,
@@ -193,8 +221,100 @@ test(
       system: "Synthetic Coach",
       greeting: false,
       pollMs: 100,
-      complete: (context, signal, system, tools, _ref, budget) => {
+      complete: async (context, signal, system, tools, ref, budget) => {
         activeSignal = signal;
+        if (gatewayMode) {
+          // Actual installed options and dispatcher, receiving the runner's
+          // tools unchanged. Only the offline sandbox Pi loop is scripted.
+          const gateway = await openProfileGateway(
+            store,
+            signal,
+            workerGatewayOptions(store, {
+              prompt: system,
+              tools: tools!,
+              ref,
+              budget,
+            }),
+          );
+          const messages: any[] = [
+            { role: "system", content: system },
+            { role: "user", content: context },
+          ];
+          try {
+            const catalog = await gateway.handle({ kind: "catalog" });
+            while (true) {
+              const response = await gateway.handle({
+                kind: "provider",
+                body: {
+                  model: "synthetic",
+                  messages,
+                  stream: true,
+                  tools: catalog.tools.map((tool: any) => ({
+                    type: "function",
+                    function: tool,
+                  })),
+                },
+              });
+              let text = "";
+              let selected: any;
+              for (const line of response.body.split("\n")) {
+                if (!line.startsWith("data: ") || line === "data: [DONE]")
+                  continue;
+                const delta = JSON.parse(line.slice(6)).choices?.[0]?.delta;
+                text += delta?.content || "";
+                if (delta?.tool_calls?.length) selected = delta.tool_calls[0];
+              }
+              if (!selected) return text;
+              const call = {
+                kind: "tool",
+                name: selected.function.name,
+                args: JSON.parse(selected.function.arguments),
+                toolCallId: selected.id,
+              };
+              const before = calls.filter(
+                (c) => c.args?.event === "tool_dispatch",
+              ).length;
+              const beforeHostCalls = calls.filter(
+                (c) => c.tool === call.name,
+              ).length;
+              await assert.rejects(
+                gateway.handle({ ...call, toolCallId: "forged" }),
+                /NATIVE_REQUEST_REJECTED/,
+              );
+              await assert.rejects(
+                gateway.handle({ ...call, args: { unoffered: true } }),
+                /NATIVE_REQUEST_REJECTED/,
+              );
+              assert.equal(
+                calls.filter((c) => c.args?.event === "tool_dispatch").length,
+                before,
+              );
+              gatewayRejectedSelections += 2;
+              const result = await gateway.handle(call);
+              assert.deepEqual(
+                await gateway.handle(call),
+                result,
+                "replayed selection returns cached result",
+              );
+              assert.equal(
+                calls.filter((c) => c.tool === call.name).length,
+                beforeHostCalls + 1,
+                "cached gateway replay must not execute the host tool twice",
+              );
+              gatewaySelections++;
+              messages.push(
+                { role: "assistant", content: null, tool_calls: [selected] },
+                {
+                  role: "tool",
+                  tool_call_id: selected.id,
+                  content: JSON.stringify(result),
+                },
+              );
+            }
+          } finally {
+            await gateway.close();
+          }
+        }
         return complete(
           {
             baseUrl: provider.origin + "/v1",
@@ -225,6 +345,24 @@ test(
           c.args.request_id === id &&
           c.args.event === "tool_dispatch",
       );
+    const inViewport = async (selector: string) =>
+      page!.locator(selector).evaluate(
+        (el) =>
+          new Promise<number>((resolve) => {
+            const observer = new IntersectionObserver((entries) => {
+              resolve(entries[0].intersectionRatio);
+              observer.disconnect();
+            });
+            observer.observe(el);
+          }),
+      );
+    const assertInViewport = async (selector: string) => {
+      await until(
+        `${selector} entirely in the viewport`,
+        async () => (await inViewport(selector)) >= 0.99,
+      );
+      assert.ok((await inViewport(selector)) >= 0.99);
+    };
     const ackCount = () => page!.locator(".coach-hub-tool-ack").count();
     const shot = async (name: string) => {
       if (page && evidence) {
@@ -267,9 +405,17 @@ test(
       if (build) {
         browser = await chromium.launch({
           executablePath: process.env.CHROME_PATH || "/usr/bin/google-chrome",
-          args: ["--no-sandbox", "--disable-background-networking"],
+          args: [
+            "--no-sandbox",
+            "--disable-background-networking",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+          ],
         });
-        page = await browser.newPage({ viewport: { width: 900, height: 820 } });
+        page = await browser.newPage({
+          viewport: { width: 390, height: 844 },
+          isMobile: true,
+          hasTouch: true,
+        });
         await page.route("**/*", (route) => {
           const url = new URL(route.request().url());
           return url.origin !== b.origin ||
@@ -278,7 +424,38 @@ test(
             : route.continue();
         });
         page.on("pageerror", (error) => errors.push(String(error)));
+        await page.addInitScript(() => {
+          const w = window as any;
+          w.__qaPushEnabled = true;
+          w.__qaPushes = 0;
+          w.__qaAckPaints = 0;
+          document.addEventListener("DOMContentLoaded", () => {
+            let ackPresent = false;
+            new MutationObserver(() => {
+              const present = !!document.querySelector(".coach-hub-tool-ack");
+              if (present && !ackPresent) w.__qaAckPaints++;
+              ackPresent = present;
+            }).observe(document.body, { childList: true, subtree: true });
+            const socket = new WebSocket(
+              location.origin.replace("http", "ws") + "/ws",
+            );
+            socket.onopen = () =>
+              socket.send(JSON.stringify({ type: "auth", token: w.__qaToken }));
+            socket.onmessage = (event) => {
+              const message = JSON.parse(event.data);
+              if (message.type === "authenticated") w.__qaSocketReady = true;
+              if (message.type === "coach_timeline_updated") {
+                w.__qaPushes++;
+                if (w.__qaPushEnabled)
+                  window.dispatchEvent(
+                    new CustomEvent("coach-timeline-updated"),
+                  );
+              }
+            };
+          });
+        });
         await page.goto(b.origin);
+        await page.waitForFunction(() => (window as any).__qaSocketReady);
         await page.locator("textarea").last().waitFor();
       }
       await worker.start();
@@ -286,7 +463,10 @@ test(
       // even after hydration and a deliberately held first inference.
       for (const text of [
         "Hello there",
-        "Explain why consistency matters in training",
+        "Explain why consistency matters in training. " +
+          "Prior training history: steady practice, recovery and manageable effort. "
+            .repeat(18)
+            .trim(),
       ]) {
         const id = await send(text);
         await sleep(2200);
@@ -305,22 +485,52 @@ test(
         }
       }
       const id = await send("Tool research with two additional calls");
+      if (page) {
+        const dimensions = await page
+          .locator(".coach-hub-thread")
+          .evaluate((el) => ({
+            height: el.clientHeight,
+            scroll: el.scrollHeight,
+          }));
+        assert.ok(
+          dimensions.scroll > dimensions.height * 2,
+          "phone has substantial prior history",
+        );
+        await page.locator(".coach-hub-thread").evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        await sleep(100);
+      }
       firstTurn.release();
       await until("first slow tool dispatch", () => holding);
       assert.equal(toolReports(id).length, 1);
       assert.equal((await row(id)).research_progress.tool_dispatched, true);
       const dispatched = toolReports(id)[0].at;
+      const hostCall = calls.find(
+        (c) => c.tool === "coach_read_profile" && c.args?.request_id === id,
+      )!;
+      assert.ok(
+        hostCall.at >= dispatched,
+        "report precedes actual host MCP execution",
+      );
       if (page) {
         await page.getByText(ACK, { exact: true }).waitFor();
+        await assertInViewport(".coach-hub-tool-ack");
+        assert.ok(
+          (await page.evaluate(() => (window as any).__qaPushes)) > 0,
+          "real member socket invalidation received",
+        );
         measurements.push({
-          event: "ack_visible_before_tool_result",
+          event: "ack_in_phone_viewport_before_tool_result",
+          viewport: page.viewportSize(),
+          reportToHostToolMs: Math.round(hostCall.at - dispatched),
+          intersectionRatio: await inViewport(".coach-hub-tool-ack"),
+          socketPushes: await page.evaluate(() => (window as any).__qaPushes),
           milliseconds: Math.round(performance.now() - dispatched),
           toolHeld: holding,
         });
         assert.equal(await ackCount(), 1);
-        await shot("01-ack-slow-tool-desktop");
-        await page.setViewportSize({ width: 390, height: 844 });
-        await shot("02-ack-slow-tool-phone");
+        await shot("01-ack-slow-tool-phone-history");
         await page.reload();
         await page.locator("textarea").last().waitFor();
         await until(
@@ -369,13 +579,113 @@ test(
         assert.equal(await ackCount(), 0);
         await shot("04-separate-final");
       }
+      // Fast completion: never wait for a paint/poll to publish the final.
+      // With reads unavailable for one delivery interval, only the final may
+      // appear on recovery; no minimum acknowledgment display time is added.
+      for (const push of [true, false]) {
+        holdTool = gate();
+        const fast = await send(
+          `Fast single tool ${push ? "push" : "poll-only"}`,
+        );
+        if (page) {
+          await page.evaluate((enabled) => {
+            (window as any).__qaPushEnabled = enabled;
+          }, push);
+        }
+        const beforePaints = page
+          ? await page.evaluate(() => (window as any).__qaAckPaints)
+          : 0;
+        if (!push) offline = true;
+        const start = performance.now();
+        holdTool.release();
+        firstTurn.release();
+        await until(
+          "fast final without waiting for member refresh",
+          async () => (await row(fast)).delivery_status === "completed",
+        );
+        const finishedAt = performance.now();
+        const finalMs = Math.round(finishedAt - start);
+        assert.ok(
+          finalMs < 2000,
+          "final is not held for a poll or acknowledgment dwell",
+        );
+        if (!push) {
+          await sleep(1100);
+          offline = false;
+        }
+        if (page) {
+          await page.evaluate(() => window.dispatchEvent(new Event("online")));
+          await page
+            .getByText(
+              `Final answer: Fast single tool ${push ? "push" : "poll-only"}`,
+              { exact: true },
+            )
+            .waitFor();
+          assert.equal(await ackCount(), 0);
+          const paints =
+            (await page.evaluate(() => (window as any).__qaAckPaints)) -
+            beforePaints;
+          if (!push)
+            assert.equal(
+              paints,
+              0,
+              "no delayed acknowledgment after a fast final",
+            );
+          measurements.push({
+            event: "fast_tool",
+            push,
+            inferenceReleaseToFinalMs: finalMs,
+            dispatchToFinalMs: Math.round(finishedAt - toolReports(fast)[0].at),
+            acknowledgmentInsertions: paints,
+            reports: toolReports(fast).length,
+          });
+          await page.evaluate(() => {
+            (window as any).__qaPushEnabled = true;
+          });
+        }
+        assert.equal(toolReports(fast).length, 1);
+      }
       const beforeCancelTurns = turns;
       holdTool = gate();
       const cancelled = await send("Cancel during a slow additional tool");
+      let scrolledAway = 0;
+      let historyAnchorY = 0;
+      if (page) {
+        await page.locator(".coach-hub-thread").evaluate((el) => {
+          el.scrollTop = 100;
+        });
+        await sleep(100);
+        scrolledAway = await page
+          .locator(".coach-hub-thread")
+          .evaluate((el) => el.scrollTop);
+        historyAnchorY = (await page
+          .getByText("Final answer: Hello there", { exact: true })
+          .boundingBox())!.y;
+      }
       firstTurn.release();
       await until("cancel tool held", () => holding);
       if (page) {
         await page.getByText(ACK, { exact: true }).waitFor();
+        assert.ok(
+          Math.abs(
+            (await page
+              .getByText("Final answer: Hello there", { exact: true })
+              .boundingBox())!.y - historyAnchorY,
+          ) <= 2,
+          "ack must preserve the visible history anchor (scroll anchoring may adjust scrollTop for the hint)",
+        );
+        assert.equal(await inViewport(".coach-hub-tool-ack"), 0);
+        await assertInViewport(".coach-hub-new-messages-hint");
+        await shot("02-scrolled-away-new-activity-control");
+        await page
+          .getByRole("button", { name: "New Coach activity ↓", exact: true })
+          .click();
+        await assertInViewport(".coach-hub-tool-ack");
+        await shot("03-return-to-ack-and-stop");
+        measurements.push({
+          event: "scroll_away_preserved_and_return_control",
+          scrollTop: scrolledAway,
+        });
         await page
           .getByRole("button", { name: "Stop this question", exact: true })
           .click();
@@ -412,6 +722,15 @@ test(
         await shot("05-stopped-no-late-ack");
       }
       assert.deepEqual(errors, []);
+      assert.equal(
+        turns,
+        10,
+        "no extra inference to compose an acknowledgment",
+      );
+      if (gatewayMode) {
+        assert.equal(gatewaySelections, 4);
+        assert.equal(gatewayRejectedSelections, 10);
+      }
       measurements.push({
         scenarios: [
           "short direct",
@@ -423,11 +742,17 @@ test(
           "final",
           "Stop",
           "late report",
+          "fast push",
+          "fast final between member reads",
+          "scroll-away and return control",
         ],
         providerTurns: turns,
         toolReports: calls.filter((c) => c.args?.event === "tool_dispatch")
           .length,
         actualBrowser: !!page,
+        gatewayMode,
+        gatewaySelections,
+        gatewayRejectedSelections,
       });
       if (evidence)
         await writeFile(
@@ -459,7 +784,9 @@ test(
       await browser?.close();
       await provider.close();
       await closeServer(hop);
+      sockets.close();
       await b.close();
+      await rm(home, { recursive: true, force: true });
     }
   },
 );
