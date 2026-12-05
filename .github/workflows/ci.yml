@@ -69,7 +69,7 @@ jobs:
       - shell: bash
         run: npx tsx --test --test-concurrency=1 --test-force-exit tests/workspace-sandbox.test.ts
   package:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -79,6 +79,10 @@ jobs:
           fetch-depth: 0 # Frozen protocol-1 launcher compatibility history.
       - uses: ./.github/actions/prepare
       - uses: ./.github/actions/native-image
+      - name: Qualify release producer and immutable identity rejection (no publication)
+        run: |
+          node scripts/release-build.mjs "$RUNNER_TEMP/coach-release"
+          node scripts/release-image-contract.mjs "$RUNNER_TEMP/coach-release"
       - run: npm run test:package
   updater:
     runs-on: ubuntu-latest
