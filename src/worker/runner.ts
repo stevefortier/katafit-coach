@@ -1720,7 +1720,25 @@ export class Worker {
                 ? [this.memorySearchTool(c, memory, budget, terminal, ref)]
                 : []),
               ...capability.tools(),
-            ],
+            ].map((tool) =>
+              watch && request.progress_events?.includes("tool_dispatch")
+                ? {
+                    ...tool,
+                    execute: async (
+                      ...args: Parameters<typeof tool.execute>
+                    ) => {
+                      // Only tools handed to inference are wrapped. Mandatory
+                      // context, recall and photo hydration never enter here.
+                      // Both Pi and the isolated gateway invoke this boundary
+                      // after validating the model-selected call's arguments.
+                      inferenceSignal.throwIfAborted();
+                      await watch!.toolDispatch();
+                      inferenceSignal.throwIfAborted();
+                      return tool.execute(...args);
+                    },
+                  }
+                : tool,
+            ),
             ref,
             {
               deadlineAt,
@@ -1922,6 +1940,7 @@ export class Worker {
       }
     })().catch(() => {});
     let ordinal = 0;
+    let toolReported = false;
     let reports: Promise<void> = Promise.resolve();
     const report = (event: "provider_dispatch" | "provider_turn") => {
       const at = ordinal;
@@ -1950,6 +1969,27 @@ export class Worker {
         report("provider_dispatch");
       },
       turn: () => report("provider_turn"),
+      toolDispatch: async () => {
+        if (toolReported || live.aborted || stopped) return;
+        toolReported = true;
+        // Do not queue behind model milestones or wait for the tool result.
+        // Best effort, bounded, and never retried after another tool or final.
+        try {
+          observe(
+            await reporter.call(
+              "coach_report_progress",
+              {
+                ...fence,
+                event: "tool_dispatch",
+                ordinal: 1,
+              },
+              3000,
+            ),
+          );
+        } catch {
+          /* An unavailable progress channel must not fail the answer. */
+        }
+      },
       /** One decisive read after a failure, independent of the watch loop. */
       confirm: async () => {
         if (stopped) return true;

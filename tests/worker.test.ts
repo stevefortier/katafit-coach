@@ -209,6 +209,7 @@ export async function fixture(
     memoryDenial?: { code: string; after: number };
     /** Backend advertising coach.request-progress.v1 on the claim. */
     progress?: boolean;
+    toolProgress?: boolean;
     /** What coach_request_status answers instead of the real state. */
     statusAnswer?: "error" | "lost";
     holdContext?: () => Promise<void>;
@@ -477,7 +478,13 @@ export async function fixture(
             };
             value = {
               request: options.progress
-                ? { ...current, status_protocol: "coach.request-progress.v1" }
+                ? {
+                    ...current,
+                    status_protocol: "coach.request-progress.v1",
+                    ...(options.toolProgress
+                      ? { progress_events: ["tool_dispatch"] }
+                      : {}),
+                  }
                 : current,
             };
           } else value = { request: null };
@@ -1989,3 +1996,47 @@ test("lost manual POST is observed as the same queue without replaying confirmat
     await rm(home, { recursive: true, force: true });
   }
 });
+
+for (const advertised of [false, true]) {
+  test(`model tools report once only with dispatch advertisement (${advertised})`, async () => {
+    const f = await fixture({
+      progress: true,
+      toolProgress: advertised,
+      data: true,
+    });
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      vision: true,
+      complete: async (_c, signal, _p, tools, _r, budget) => {
+        assert.equal(
+          f.progress.filter((p) => p.event === "tool_dispatch").length,
+          0,
+        );
+        budget!.onProviderDispatch!();
+        budget!.onProviderTurn!();
+        const tool = tools!.find((t) => t.name === "coach_read_media")!;
+        assert.ok(tool);
+        for (let i = 0; i < 2; i++) {
+          await tool
+            .execute(`call-${i}`, { media_ref: `synthetic-${i}` }, signal)
+            .catch(() => {});
+          assert.equal(
+            f.progress.filter((p) => p.event === "tool_dispatch").length,
+            advertised ? 1 : 0,
+          );
+        }
+        return "Final answer";
+      },
+    });
+    try {
+      f.enqueue("Question without a special trigger");
+      await worker.pollOnce();
+      assert.equal(f.publications, 1);
+    } finally {
+      await worker.stop();
+      await f.close();
+    }
+  });
+}
