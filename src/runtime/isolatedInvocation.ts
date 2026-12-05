@@ -44,6 +44,15 @@ export function workerGatewayOptions(
     skills: true,
     onDiagnostic: call.onDiagnostic,
     onProviderDispatch: call.budget?.onProviderDispatch,
+    ...(call.budget?.onProviderTurn
+      ? {
+          onProviderResponse: () => {
+            try {
+              call.budget?.onProviderTurn?.();
+            } catch {}
+          },
+        }
+      : {}),
     diagnosticRef: call.ref,
     ...(call.budget?.attribution
       ? { diagnosticAttribution: call.budget.attribution }
@@ -95,7 +104,7 @@ export function isolatedWorkerCompletion(
       return runtime;
     });
     const cycleMs = Math.min(
-      100000,
+      270000,
       (budget?.deadlineAt ?? Date.now() + 100000) - Date.now(),
     );
     if (!(cycleMs > 0)) throw new Error("LEASE_EXPIRED");
@@ -121,6 +130,7 @@ export function isolatedWorkerCompletion(
           ...(budget?.images?.length ? { images: budget.images } : {}),
           signal,
           cycleMs,
+          deadlineAt: budget?.deadlineAt,
         }),
       );
       signal.throwIfAborted();

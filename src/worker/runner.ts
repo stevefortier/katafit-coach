@@ -43,6 +43,12 @@ import { integrationAdmitted } from "../capability/integrations.js";
 import { backendWireBudget } from "../katafit/wireBudget.js";
 import { serializeContext } from "../katafit/context.js";
 import { effectivePrompt, fetchInstructions } from "../runtime/prompt.js";
+import {
+  GREETING_GUIDANCE,
+  GREETING_PROTOCOL_TOOL,
+  GREETING_REQUEST,
+  parseGreetings,
+} from "./greeting.js";
 import { photoReviewGuidance } from "./photoReviewGuidance.js";
 import { acquireDayMeals } from "./dayMealEvidence.js";
 import { acquireTaskPhotos, photoEvidenceGuidance } from "./photoEvidence.js";
@@ -252,6 +258,12 @@ export interface WorkerOptions {
   /** Minimum interval between memory recoveries with nothing deferred (ms). */
   recoveryMs?: number;
   presenceMs?: number;
+  /** How often a leased chat request is checked for a member Stop (ms). */
+  statusMs?: number;
+  /** Set false to keep this Coach from preparing its own greeting. */
+  greeting?: boolean;
+  /** Overrides the backend's greeting refresh interval (ms). */
+  greetingMs?: number;
   modelMs?: number;
   isolationMs?: number;
   /** Immutable snapshot captured when this Worker instance is constructed. */
@@ -414,6 +426,12 @@ function resultSupportsTargetScope(kind: string, schema: any): boolean {
       : false;
 }
 
+// Advertised by the backend on a claimed chat request (status_protocol).
+const REQUEST_PROGRESS_PROTOCOL = "coach.request-progress.v1";
+const REQUEST_STATUS_MS = 2000;
+// One short, tool-less completion; a failed attempt is retried after a pause.
+const GREETING_MODEL_MS = 60000;
+const GREETING_RETRY_MS = 120000;
 export class Worker {
   private controller = new AbortController();
   private active?: Promise<void>;
@@ -685,6 +703,9 @@ export class Worker {
   // the real invocation owned until it settles, including queued admission.
   private readonly invocations = new Set<Promise<string>>();
   private presenceTimer?: ReturnType<typeof setInterval>;
+  private greetings?: { language: string; text: string }[];
+  private greetingTimer?: ReturnType<typeof setTimeout>;
+  private greetingWork?: Promise<void>;
   private presenceCall?: Promise<void>;
   private readonly instanceId = randomUUID();
   private presenceGeneration?: string;
@@ -1336,6 +1357,7 @@ export class Worker {
       });
     let modelSignal: AbortSignal | undefined;
     let inferenceStarted = false;
+    let watch: ReturnType<Worker["watchRequest"]> | undefined;
     let taskAttempt = false;
     let fence: any;
     let deadline = 0;
@@ -1447,7 +1469,7 @@ export class Worker {
         !!this.options.actionLedger?.snapshot &&
         !!this.options.integrationDirectory;
       const { request } = await c.call("coach_claim_request", {
-        lease_seconds: 120,
+        lease_seconds: 300,
         ...(taskPlane.capability
           ? {
               capability_protocols: [
@@ -1484,8 +1506,14 @@ export class Worker {
         ) - 2000;
       this.update("working");
       stage("claimed", { leaseGeneration: request.lease_generation });
-      await c.call("coach_start_request", fence, budget());
-      const context = await c.call("coach_read_context", fence, budget());
+      // One member Stop ends this attempt wherever it is: the start, the
+      // context read, read discovery, inference or its tools.
+      const terminal = new AbortController();
+      if (request.status_protocol === REQUEST_PROGRESS_PROTOCOL)
+        watch = this.watchRequest(fence, signal, () => terminal.abort());
+      const leased = c.withSignal(terminal.signal);
+      await leased.call("coach_start_request", fence, budget());
+      const context = await leased.call("coach_read_context", fence, budget());
       const current = context.request;
       if (
         !current ||
@@ -1512,13 +1540,12 @@ export class Worker {
       )
         throw new Error("CONTEXT_REJECTED");
       const ms = Math.min(
-        this.options.modelMs ?? 100000,
+        this.options.modelMs ?? 270000,
         deadline - Date.now() - 10000,
       );
       if (ms <= 0) throw new Error("LEASE_EXPIRED");
       const deadlineAt = Date.now() + ms;
       const timeout = AbortSignal.timeout(ms);
-      const terminal = new AbortController();
       modelSignal = AbortSignal.any([signal, timeout, terminal.signal]);
       const inferenceSignal = modelSignal;
       const reads = await bounded(
@@ -1706,6 +1733,13 @@ export class Worker {
             {
               deadlineAt,
               readBudget: reads.readBudget,
+              // Real provider events only; shown to the member as progress.
+              ...(watch
+                ? {
+                    onProviderDispatch: watch.dispatch,
+                    onProviderTurn: watch.turn,
+                  }
+                : {}),
               trace: { origin: trace.origin, clock: trace.clock },
               ...(attached
                 ? { images: attached.images }
@@ -1740,6 +1774,12 @@ export class Worker {
           this.unresolvedRequests.delete(JSON.stringify(fence));
           throw new SafeError("MEMORY_CHANGED");
         }
+        // A Stop that won the race with this reply is a definite refusal:
+        // the backend records it only on a request that never completed.
+        if (await watch?.confirm()) {
+          publishing = false;
+          this.unresolvedRequests.delete(JSON.stringify(fence));
+        }
         throw error;
       }
       stage("verifying");
@@ -1763,6 +1803,21 @@ export class Worker {
       stage("reply-persisted");
     } catch (error) {
       this.discovered = undefined;
+      // The member stopped this attempt: nothing is published, no failure is
+      // reported (the request is already settled) and nothing is replayed.
+      // A failure that only looks like one (lease lost, timeout) is confirmed
+      // against the exact request before being treated as a Stop.
+      if (
+        watch &&
+        !publishing &&
+        !signal.aborted &&
+        (watch.stopped || (await watch.confirm()))
+      ) {
+        watch.close();
+        this.update("idle");
+        stage("cancelled", { memberStop: 1 });
+        return;
+      }
       const failure = publishing
         ? new SafeError("DELIVERY_UNVERIFIED")
         : signal.aborted
@@ -1820,8 +1875,108 @@ export class Worker {
       }
       throw failure;
     } finally {
+      watch?.close();
       disposeReads?.();
     }
+  }
+  /**
+   * coach.request-progress.v1 for one leased chat request. The status read is
+   * exact (this request, this lease generation), returns a state only and
+   * writes nothing, so it can run every couple of seconds through a context
+   * read and a minutes-long inference. Only an explicit `stopped` is a Stop:
+   * an unknown, failed or `lost` read never cancels work. Provider dispatches
+   * and completed turns are reported as they happen, in order, never on a
+   * timer; each report's answer is also a Stop check.
+   */
+  private watchRequest(
+    fence: { request_id: string; lease_generation: number },
+    signal: AbortSignal,
+    onStop: () => void,
+  ) {
+    const closed = new AbortController();
+    const live = AbortSignal.any([signal, closed.signal]);
+    // Status polls are deliberately not logged: only their outcome matters.
+    const quiet = new Client(this.options.origin, this.options.token, live);
+    const reporter = new Client(
+      this.options.origin,
+      this.options.token,
+      live,
+      (event) => this.diagnostic(event),
+    );
+    let stopped = false;
+    const observe = (result: any) => {
+      if (
+        stopped ||
+        result?.request_id !== fence.request_id ||
+        result?.lease_generation !== fence.lease_generation ||
+        result?.state !== "stopped"
+      )
+        return;
+      stopped = true;
+      try {
+        onStop();
+      } catch {}
+    };
+    void (async () => {
+      while (!live.aborted && !stopped) {
+        await sleep(this.options.statusMs ?? REQUEST_STATUS_MS, undefined, {
+          signal: live,
+        });
+        try {
+          observe(await quiet.call("coach_request_status", fence, 3000));
+        } catch {
+          /* Unknown is never a Stop; publication stays independently fenced. */
+        }
+      }
+    })().catch(() => {});
+    let ordinal = 0;
+    let reports: Promise<void> = Promise.resolve();
+    const report = (event: "provider_dispatch" | "provider_turn") => {
+      const at = ordinal;
+      if (at < 1 || at > 96) return;
+      reports = reports.then(async () => {
+        if (live.aborted || stopped) return;
+        try {
+          observe(
+            await reporter.call(
+              "coach_report_progress",
+              { ...fence, event, ordinal: at },
+              3000,
+            ),
+          );
+        } catch {
+          /* A missed milestone is not a failure of the request. */
+        }
+      });
+    };
+    return {
+      get stopped() {
+        return stopped;
+      },
+      dispatch: () => {
+        ordinal++;
+        report("provider_dispatch");
+      },
+      turn: () => report("provider_turn"),
+      /** One decisive read after a failure, independent of the watch loop. */
+      confirm: async () => {
+        if (stopped) return true;
+        if (signal.aborted) return false;
+        try {
+          observe(
+            await new Client(
+              this.options.origin,
+              this.options.token,
+              AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+            ).call("coach_request_status", fence, 3000),
+          );
+        } catch {
+          /* Unknown is never a Stop. */
+        }
+        return stopped;
+      },
+      close: () => closed.abort(),
+    };
   }
   private async reconcileTask(
     pending: PendingTask | Incident | undefined = this.pendingTask,
@@ -2705,6 +2860,15 @@ export class Worker {
             tick,
             this.options.presenceMs ?? 10000,
           );
+          // Only a backend that offers it, and only once this instance is
+          // registered as running: the greeting is tied to its liveness.
+          if (
+            this.options.greeting !== false &&
+            catalog.tools.some(
+              (tool: any) => tool?.name === GREETING_PROTOCOL_TOOL,
+            )
+          )
+            this.greetingWork = this.provisionGreeting();
         }
         return this.presence;
       } catch (error) {
@@ -2714,6 +2878,76 @@ export class Worker {
       }
     })();
     return this.startup;
+  }
+  /**
+   * coach.greeting.v1. Written once per Worker (one persona snapshot) by the
+   * operator's own model from the persona alone, then re-provisioned on the
+   * backend's refresh interval so it stays tied to a live worker. Never
+   * blocks or fails polling: without a usable greeting a hello is simply
+   * answered like any other message.
+   */
+  private async provisionGreeting(): Promise<void> {
+    const signal = this.controller.signal;
+    if (signal.aborted) return;
+    const ref = randomUUID();
+    const secrets = [this.options.token, ...(this.options.secrets ?? [])];
+    let next = GREETING_RETRY_MS;
+    try {
+      if (this.updateQuiesced) return;
+      if (!this.greetings) {
+        const written = parseGreetings(
+          await this.options.complete(
+            GREETING_REQUEST,
+            AbortSignal.any([signal, AbortSignal.timeout(GREETING_MODEL_MS)]),
+            effectivePrompt(this.options.system, GREETING_GUIDANCE, secrets),
+            [],
+            ref,
+            { deadlineAt: Date.now() + GREETING_MODEL_MS },
+          ),
+          secrets,
+        );
+        if (!written.length) throw new Error("OUTPUT_REJECTED");
+        this.greetings = written;
+      }
+      const result = await new Client(
+        this.options.origin,
+        this.options.token,
+        AbortSignal.any([signal, AbortSignal.timeout(PRESENCE_REPORT_MS)]),
+        (event) => this.diagnostic(event),
+      ).call(
+        "coach_provision_greeting",
+        { instance_id: this.instanceId, greetings: this.greetings },
+        PRESENCE_CALL_MS,
+      );
+      const refresh = Number(result?.refresh_after_seconds);
+      next =
+        this.options.greetingMs ??
+        Math.max(30, Math.min(3600, Number.isFinite(refresh) ? refresh : 300)) *
+          1000;
+      this.diagnostic({
+        source: "worker",
+        stage: "greeting-provisioned",
+        level: "verbose",
+        ref,
+        metadata: { greetings: this.greetings.length },
+      });
+    } catch (error) {
+      if (!signal.aborted)
+        this.diagnostic({
+          source: "worker",
+          stage: "greeting-skipped",
+          level: "warn",
+          ref,
+          error: safeError(error),
+        });
+    } finally {
+      if (!signal.aborted) {
+        this.greetingTimer = setTimeout(() => {
+          this.greetingWork = this.provisionGreeting();
+        }, next);
+        this.greetingTimer.unref?.();
+      }
+    }
   }
   private async report(state: "running" | "stopped") {
     if (state === "stopped" && !this.presenceGeneration)
@@ -2799,8 +3033,10 @@ export class Worker {
     return (async () => {
       this.controller.abort();
       if (this.presenceTimer) clearInterval(this.presenceTimer);
+      if (this.greetingTimer) clearTimeout(this.greetingTimer);
       await Promise.allSettled([
         this.startup,
+        this.greetingWork,
         this.presenceCall,
         this.active,
         this.loop,

@@ -43,11 +43,12 @@
     "leaflet": "^1.9.4",
     "sharp": "0.35.5",
     "sigstore": "5.0.1",
-    "ws": "8.21.3"
+    "ws": "8.23.1"
   },
   "overrides": {
     "@earendil-works/pi-coding-agent": {
-      "undici": "8.12.3"
+      "undici": "8.12.3",
+      "cross-spawn": "7.1.2"
     },
     "guarded-fetch": {
       "undici": "7.30.2"

@@ -68,6 +68,8 @@ export const stages = [
   "idle",
   "stopped",
   "presence-stop-recovery",
+  "greeting-provisioned",
+  "greeting-skipped",
   "preview-started",
   "preview-completed",
   "memory-recalled",
