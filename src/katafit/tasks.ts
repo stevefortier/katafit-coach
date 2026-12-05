@@ -6,6 +6,11 @@ import {
   legacyDailyInsightContract,
   nextSetOutcomesContract,
   NEXT_SET_OUTCOMES,
+  targetScopeWorkoutSuggestionsContract,
+  targetScopeExerciseSuggestionsContract,
+  targetScopeExerciseSuggestionsWithNextSetOutcomesContract,
+  TARGET_SCOPE_WORKOUT_SUGGESTIONS,
+  TARGET_SCOPE_EXERCISE_SUGGESTIONS,
 } from "./taskCatalog.js";
 import { Client } from "./client.js";
 import { assertNoSecrets } from "../config/store.js";
@@ -56,8 +61,15 @@ const variants = new Map<string, any[]>(
     c.kind === "daily_insight"
       ? [c, legacyDailyInsightContract]
       : c.kind === "exercise_suggestions"
-        ? [c, nextSetOutcomesContract]
-        : [c],
+        ? [
+            c,
+            targetScopeExerciseSuggestionsContract,
+            nextSetOutcomesContract,
+            targetScopeExerciseSuggestionsWithNextSetOutcomesContract,
+          ]
+        : c.kind === "workout_suggestions"
+          ? [c, targetScopeWorkoutSuggestionsContract]
+          : [c],
   ]),
 );
 const validators = new Map(
@@ -142,18 +154,45 @@ export async function discoverTaskPlane(c: Client): Promise<{
       ...(Number.isInteger(cap.claim_wait?.max_ms) && cap.claim_wait.max_ms > 0
         ? { claimWaitMs: Math.min(CLAIM_WAIT_MS, cap.claim_wait.max_ms) }
         : {}),
-      ...(Array.isArray(cap.result_extensions) &&
-      kinds.includes(nextSetOutcomesContract.kind) &&
-      cap.result_extensions.some(
-        (x: any) =>
-          x?.name === NEXT_SET_OUTCOMES &&
-          x.kind === nextSetOutcomesContract.kind &&
-          isDeepStrictEqual(
-            x.result_schema,
-            nextSetOutcomesContract.result_schema,
-          ),
-      )
-        ? { resultExtensions: [NEXT_SET_OUTCOMES] }
+      ...(Array.isArray(cap.result_extensions)
+        ? (() => {
+            const offered = (name: string, kind: string, schema: unknown) =>
+              cap.result_extensions.some(
+                (x: any) =>
+                  x?.name === name &&
+                  x.kind === kind &&
+                  isDeepStrictEqual(x.result_schema, schema),
+              );
+            const resultExtensions: string[] = [];
+            if (
+              kinds.includes("workout_suggestions") &&
+              offered(
+                TARGET_SCOPE_WORKOUT_SUGGESTIONS,
+                targetScopeWorkoutSuggestionsContract.kind,
+                targetScopeWorkoutSuggestionsContract.result_schema,
+              )
+            )
+              resultExtensions.push(TARGET_SCOPE_WORKOUT_SUGGESTIONS);
+            if (
+              kinds.includes("exercise_suggestions") &&
+              offered(
+                TARGET_SCOPE_EXERCISE_SUGGESTIONS,
+                targetScopeExerciseSuggestionsContract.kind,
+                targetScopeExerciseSuggestionsContract.result_schema,
+              )
+            )
+              resultExtensions.push(TARGET_SCOPE_EXERCISE_SUGGESTIONS);
+            if (
+              kinds.includes("exercise_suggestions") &&
+              offered(
+                NEXT_SET_OUTCOMES,
+                nextSetOutcomesContract.kind,
+                nextSetOutcomesContract.result_schema,
+              )
+            )
+              resultExtensions.push(NEXT_SET_OUTCOMES);
+            return resultExtensions.length ? { resultExtensions } : {};
+          })()
         : {}),
     };
   } catch {
