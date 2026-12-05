@@ -1,6 +1,6 @@
 # Kata.fit Coach — standalone pilot
 
-Member chat research can use several minutes across bounded calls. The earlier of the granted lease and request expiry always wins; shorter configured budgets remain effective.
+Member chat research can use several minutes across bounded calls. The earlier of the granted lease and request expiry always wins; shorter configured budgets remain effective. With a backend that offers them, the worker prepares its own greeting for a bare hello, reports real model steps to the member's chat, and abandons a question the moment the member stops it. See [member chat status, Stop and greeting](docs/protocol.md#member-chat-status-stop-and-greeting).
 
 A local Node service with a browser studio for your Kata.fit connection, an explicit model provider, and saved coaching persona configs. No Hermes or OpenClaw dependency. One installation, one credential-authorized personal or Dojo scope. The background worker has no shell/filesystem tools or proactive scheduler. Native Operator Pi has an isolated ephemeral workspace and backend-authorized capabilities, never host access.
 

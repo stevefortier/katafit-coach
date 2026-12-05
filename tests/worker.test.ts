@@ -207,6 +207,15 @@ export async function fixture(
     holdClaim?: () => Promise<void>;
     holdReceipt?: () => Promise<void>;
     memoryDenial?: { code: string; after: number };
+    /** Backend advertising coach.request-progress.v1 on the claim. */
+    progress?: boolean;
+    /** What coach_request_status answers instead of the real state. */
+    statusAnswer?: "error" | "lost";
+    holdContext?: () => Promise<void>;
+    /** A member Stop commits just before the reply would. */
+    stopOnRespond?: boolean;
+    /** Backend offering presence and coach.greeting.v1. */
+    greeting?: boolean;
   } = {},
 ) {
   let history: any[] = [];
@@ -217,6 +226,28 @@ export async function fixture(
   let publications = 0;
   let memoryRecalls = 0;
   let contexts: any[] = [];
+  const progress: { event: string; ordinal: number }[] = [];
+  const provisions: any[] = [];
+  const find = (id: string) =>
+    current?.id === id ? current : previousRequests.get(id);
+  // Mirrors the backend: Stop is terminal, names the interrupted generation
+  // and bumps the lease so every later write of that attempt is refused.
+  const stop = () => {
+    current.member_stop = { lease_generation: current.lease_generation };
+    current.status = "cancelled";
+    current.lease_generation++;
+  };
+  const stateOf = (a: any) => {
+    const row = find(a.request_id);
+    return row?.status === "cancelled" &&
+      row.member_stop?.lease_generation === a.lease_generation
+      ? "stopped"
+      : row &&
+          row.lease_generation === a.lease_generation &&
+          ["claimed", "working"].includes(row.status)
+        ? "active"
+        : "lost";
+  };
   const server = createServer(async (req, res) => {
     if (req.method === "GET") {
       res.end(
@@ -276,8 +307,71 @@ export async function fixture(
           properties: { request_id: { type: "string" } },
         },
       });
+      if (options.greeting)
+        value.tools.push(
+          { name: "coach_report_worker_presence" },
+          { name: "coach_provision_greeting" },
+        );
     } else {
+      const refused =
+        options.progress &&
+        a?.request_id &&
+        [
+          "coach_start_request",
+          "coach_read_context",
+          "coach_respond",
+          "coach_fail_request",
+        ].includes(msg.params.name);
+      if (msg.params.name === "coach_read_context")
+        await options.holdContext?.();
+      if (msg.params.name === "coach_respond" && options.stopOnRespond) stop();
+      if (
+        (refused && find(a.request_id)?.status === "cancelled") ||
+        (msg.params.name === "coach_request_status" &&
+          options.statusAnswer === "error")
+      ) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              isError: true,
+              content: [
+                { type: "text", text: JSON.stringify({ code: "LEASE_LOST" }) },
+              ],
+            },
+          }),
+        );
+        return;
+      }
       switch (msg.params.name) {
+        case "coach_request_status":
+        case "coach_report_progress":
+          if (msg.params.name === "coach_report_progress")
+            progress.push({ event: a.event, ordinal: a.ordinal });
+          value = {
+            protocol: "coach.request-progress.v1",
+            request_id: a.request_id,
+            lease_generation: a.lease_generation,
+            state: options.statusAnswer ?? stateOf(a),
+          };
+          break;
+        case "coach_report_worker_presence":
+          value = {
+            instance_id: a.instance_id,
+            state: a.state,
+            ...(a.state === "running" ? { generation: "ab".repeat(16) } : {}),
+          };
+          break;
+        case "coach_provision_greeting":
+          provisions.push(a);
+          value = {
+            protocol: "coach.greeting.v1",
+            provisioned: a.greetings.length,
+            refresh_after_seconds: 300,
+          };
+          break;
         case "coach_memory_capabilities":
           value = {
             protocol: "coach.memory.v1",
@@ -381,7 +475,11 @@ export async function fixture(
                 Date.now() + (options.leaseMs ?? 120000),
               ).toISOString(),
             };
-            value = { request: current };
+            value = {
+              request: options.progress
+                ? { ...current, status_protocol: "coach.request-progress.v1" }
+                : current,
+            };
           } else value = { request: null };
           break;
         case "coach_start_request":
@@ -470,6 +568,13 @@ export async function fixture(
     get calls() {
       return calls;
     },
+    get progress() {
+      return progress;
+    },
+    get provisions() {
+      return provisions;
+    },
+    stop,
     async close() {
       server.closeAllConnections();
       await new Promise((r) => server.close(r));
@@ -520,32 +625,327 @@ test("real wire claim/context/persist/followup and restart deduplicate with cano
   }
 });
 
-test("member Stop aborts pending inference without a publication or failure write", async () => {
-  const f = await fixture();
+const aborted = (signal: AbortSignal) =>
+  new Promise<void>((resolve) =>
+    signal.aborted
+      ? resolve()
+      : signal.addEventListener("abort", () => resolve(), { once: true }),
+  );
+
+test("member Stop during inference cancels the model, publishes nothing, reports no failure and is never replayed", async () => {
+  const f = await fixture({ progress: true });
+  const stages: any[] = [];
+  let completions = 0;
   try {
     f.enqueue("Research");
-    f.current.member_stop_supported = true;
     const worker = new Worker({
       origin: f.origin,
       token: "synthetic-token",
       system: "Coach",
       modelMs: 10000,
+      statusMs: 25,
+      onDiagnostic: (event) => stages.push(event),
       complete: async (_context, signal) => {
-        f.current.status = "cancelled";
-        f.current.lease_generation++;
-        await new Promise<void>((resolve) =>
-          signal.addEventListener("abort", () => resolve(), { once: true }),
-        );
+        completions++;
+        f.stop();
+        await aborted(signal);
         return "Do not publish";
       },
     });
+    const started = performance.now();
     await worker.pollOnce();
+    assert.ok(performance.now() - started < 2000);
     assert.equal(f.publications, 0);
+    assert.equal(f.current.status, "cancelled");
     assert.ok(!f.calls.includes("coach_fail_request"));
+    assert.ok(!f.calls.includes("coach_respond"));
+    assert.ok(
+      stages.some(
+        (e) => e.stage === "cancelled" && e.metadata?.memberStop === 1,
+      ),
+    );
+    assert.ok(!stages.some((e) => e.stage === "request-failed"));
+    assert.equal(worker.state, "idle");
+    // The stopped question is never picked up again.
+    await worker.pollOnce();
+    await worker.pollOnce();
+    assert.equal(completions, 1);
+    assert.equal(f.calls.filter((c) => c === "coach_claim_request").length, 1);
+    // The worker is free for the member's next question.
+    f.enqueue("Follow-up");
+    const next = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      complete: async () => "Answer to the follow-up",
+    });
+    await next.pollOnce();
+    assert.equal(f.publications, 1);
   } finally {
     await f.close();
   }
 });
+
+test("member Stop during the context read cancels that read before any inference", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const reading = new Promise<void>((r) => (entered = r));
+  const f = await fixture({
+    progress: true,
+    holdContext: async () => {
+      entered();
+      await held;
+    },
+  });
+  let completions = 0;
+  try {
+    f.enqueue("Research");
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      statusMs: 25,
+      complete: async () => {
+        completions++;
+        return "Do not publish";
+      },
+    });
+    const poll = worker.pollOnce();
+    await reading;
+    f.stop();
+    // The read is still held at the backend: the worker must not wait for it.
+    const started = performance.now();
+    await poll;
+    assert.ok(performance.now() - started < 2000);
+    assert.equal(completions, 0);
+    assert.equal(f.publications, 0);
+    assert.ok(!f.calls.includes("coach_fail_request"));
+    assert.equal(worker.state, "idle");
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
+test("a Stop that wins the race with the reply is settled, never an ambiguous publication", async () => {
+  const f = await fixture({ progress: true, stopOnRespond: true });
+  try {
+    f.enqueue("Research");
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      statusMs: 60000,
+      complete: async () => "Finished just as the member stopped",
+    });
+    await worker.pollOnce();
+    assert.equal(f.publications, 0);
+    assert.equal(f.current.status, "cancelled");
+    assert.ok(!f.calls.includes("coach_fail_request"));
+    assert.equal(worker.state, "idle");
+    assert.equal(worker.safeToReplace, true);
+    // Not held back as an unresolved publication: the next question is answered
+    // by this same worker.
+    f.enqueue("Follow-up");
+    await worker.pollOnce();
+    assert.equal(f.calls.filter((c) => c === "coach_claim_request").length, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const statusAnswer of ["error", "lost"] as const)
+  test(`a status read that is ${statusAnswer === "error" ? "refused" : "lost"} never cancels work`, async () => {
+    const f = await fixture({ progress: true, statusAnswer });
+    try {
+      f.enqueue("Research");
+      const worker = new Worker({
+        origin: f.origin,
+        token: "synthetic-token",
+        system: "Coach",
+        statusMs: 10,
+        complete: async (_context, signal) => {
+          await new Promise((r) => setTimeout(r, 120));
+          assert.equal(signal.aborted, false);
+          return "Published answer";
+        },
+      });
+      await worker.pollOnce();
+      assert.ok(f.calls.filter((c) => c === "coach_request_status").length > 2);
+      assert.equal(f.publications, 1);
+      assert.equal(f.current.status, "completed");
+    } finally {
+      await f.close();
+    }
+  });
+
+test("a real failure under the progress protocol is still reported as a failure", async () => {
+  const f = await fixture({ progress: true });
+  try {
+    f.enqueue("Research");
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      complete: async () => {
+        throw new Error("PROVIDER_AUTH_FAILED");
+      },
+    });
+    await assert.rejects(worker.pollOnce());
+    assert.equal(f.current.status, "failed");
+    assert.ok(f.calls.includes("coach_fail_request"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("provider dispatches and completed turns are reported in order as they happen", async () => {
+  const f = await fixture({ progress: true });
+  try {
+    f.enqueue("Research");
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      statusMs: 60000,
+      complete: async (_c, _s, _p, _t, _r, budget) => {
+        for (let turn = 0; turn < 3; turn++) {
+          budget!.onProviderDispatch!();
+          budget!.onProviderTurn!();
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        return "Answer";
+      },
+    });
+    await worker.pollOnce();
+    assert.deepEqual(f.progress, [
+      { event: "provider_dispatch", ordinal: 1 },
+      { event: "provider_turn", ordinal: 1 },
+      { event: "provider_dispatch", ordinal: 2 },
+      { event: "provider_turn", ordinal: 2 },
+      { event: "provider_dispatch", ordinal: 3 },
+      { event: "provider_turn", ordinal: 3 },
+    ]);
+    assert.equal(f.publications, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a backend that does not advertise the protocol is never asked for status or progress", async () => {
+  const f = await fixture();
+  try {
+    f.enqueue("Research");
+    let hooks: unknown;
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      statusMs: 5,
+      complete: async (_c, _s, _p, _t, _r, budget) => {
+        hooks = budget?.onProviderDispatch ?? budget?.onProviderTurn;
+        await new Promise((r) => setTimeout(r, 80));
+        return "Answer";
+      },
+    });
+    await worker.pollOnce();
+    assert.equal(hooks, undefined);
+    assert.ok(!f.calls.includes("coach_request_status"));
+    assert.ok(!f.calls.includes("coach_report_progress"));
+    assert.equal(f.publications, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a running worker writes its own greeting once from the persona alone and keeps it provisioned", async () => {
+  const f = await fixture({ greeting: true });
+  const prompts: { message: string; system: string; tools: number }[] = [];
+  const worker = new Worker({
+    origin: f.origin,
+    token: "synthetic-token",
+    system: "You are Sensei, a blunt strength coach.",
+    pollMs: 60000,
+    greetingMs: 40,
+    complete: async (message, _signal, system, tools) => {
+      prompts.push({ message, system, tools: tools.length });
+      return (
+        "Here you go:\n" +
+        JSON.stringify({
+          en: ["Sensei here. What are we fixing?", "Hey. What do you need?"],
+          fr: ["Sensei. On travaille quoi ?"],
+          xx: ["ignored"],
+          de: ["synthetic-token leaks"],
+        })
+      );
+    },
+  });
+  try {
+    await worker.start();
+    for (let i = 0; i < 100 && f.provisions.length < 3; i++)
+      await new Promise((r) => setTimeout(r, 20));
+    assert.ok(f.provisions.length >= 3);
+    // Written once; refreshes re-send the same words.
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].tools, 0);
+    assert.match(
+      prompts[0].system,
+      /^You are Sensei, a blunt strength coach\./,
+    );
+    assert.match(prompts[0].system, /know nothing about that member/);
+    assert.doesNotMatch(prompts[0].message, /member_|request_id/);
+    for (const provision of f.provisions) {
+      assert.match(provision.instance_id, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(provision.greetings, [
+        { language: "en", text: "Sensei here. What are we fixing?" },
+        { language: "en", text: "Hey. What do you need?" },
+        { language: "fr", text: "Sensei. On travaille quoi ?" },
+      ]);
+    }
+    // Presence is registered before the first greeting.
+    assert.ok(
+      f.calls.indexOf("coach_report_worker_presence") <
+        f.calls.indexOf("coach_provision_greeting"),
+    );
+  } finally {
+    await worker.stop();
+    const settled = f.provisions.length;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(f.provisions.length, settled);
+    await f.close();
+  }
+});
+
+for (const [name, options, output] of [
+  ["an unusable model answer", { greeting: true }, "Hello! How can I help?"],
+  ["a backend without the greeting tool", {}, '{"en":["Hi."]}'],
+  ["an operator opt-out", { greeting: true }, '{"en":["Hi."]}'],
+] as const)
+  test(`${name} provisions no greeting`, async () => {
+    const f = await fixture(options);
+    let completions = 0;
+    const worker = new Worker({
+      origin: f.origin,
+      token: "synthetic-token",
+      system: "Coach",
+      pollMs: 60000,
+      ...(name === "an operator opt-out" ? { greeting: false } : {}),
+      complete: async () => {
+        completions++;
+        return output;
+      },
+    });
+    try {
+      await worker.start();
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(f.provisions.length, 0);
+      assert.equal(completions, name === "an unusable model answer" ? 1 : 0);
+    } finally {
+      await worker.stop();
+      await f.close();
+    }
+  });
 
 // Wall time is intentional: exercise the real worker and provider transport,
 // not a fake clock or an injected immediate timeout. The model peer is local.
@@ -558,7 +958,7 @@ for (const stop of [false, true]) {
       const { workerGatewayOptions } = await import(
         "../src/runtime/isolatedInvocation.js"
       );
-      const f = await fixture({ leaseMs: 300000 });
+      const f = await fixture({ leaseMs: 300000, progress: true });
       const home = await mkdtemp(tmpdir() + "/research-gateway-");
       const stages: string[] = [];
       let entered = 0,
@@ -573,8 +973,7 @@ for (const stop of [false, true]) {
         const timer = setTimeout(() => {
           held = performance.now() - entered;
           if (stop) {
-            f.current.status = "cancelled";
-            f.current.lease_generation++;
+            f.stop();
           } else {
             res.writeHead(200, { "content-type": "application/json" });
             res.end(
@@ -608,7 +1007,6 @@ for (const stop of [false, true]) {
         });
         f.enqueue("Synthetic research question");
         f.current.timeout_at = new Date(Date.now() + 300000).toISOString();
-        f.current.member_stop_supported = true;
         const worker = new Worker({
           origin: f.origin,
           token: "synthetic-token",
@@ -646,6 +1044,12 @@ for (const stop of [false, true]) {
         assert.ok(remaining > 260000 && remaining <= 270000);
         assert.ok(held > 25000);
         assert.ok(stages.includes("provider-dispatch"));
+        // The same gateway boundary feeds the member's milestones: one real
+        // dispatch, and a completed turn only when the provider answered.
+        assert.deepEqual(f.progress, [
+          { event: "provider_dispatch", ordinal: 1 },
+          ...(stop ? [] : [{ event: "provider_turn", ordinal: 1 }]),
+        ]);
         assert.equal(f.publications, stop ? 0 : 1);
         assert.equal(f.current.status, stop ? "cancelled" : "completed");
         assert.ok(!f.calls.includes("coach_fail_request"));

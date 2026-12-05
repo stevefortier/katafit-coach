@@ -44,6 +44,15 @@ export function workerGatewayOptions(
     skills: true,
     onDiagnostic: call.onDiagnostic,
     onProviderDispatch: call.budget?.onProviderDispatch,
+    ...(call.budget?.onProviderTurn
+      ? {
+          onProviderResponse: () => {
+            try {
+              call.budget?.onProviderTurn?.();
+            } catch {}
+          },
+        }
+      : {}),
     diagnosticRef: call.ref,
     ...(call.budget?.attribution
       ? { diagnosticAttribution: call.budget.attribution }
