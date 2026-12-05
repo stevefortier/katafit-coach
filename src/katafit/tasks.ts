@@ -69,7 +69,7 @@ const variants = new Map<string, any[]>(
           ]
         : c.kind === "workout_suggestions"
           ? [c, targetScopeWorkoutSuggestionsContract]
-        : [c],
+          : [c],
   ]),
 );
 const validators = new Map(

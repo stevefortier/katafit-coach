@@ -891,8 +891,8 @@ export const TARGET_SCOPE_EXERCISE_SUGGESTIONS_WITH_NEXT_SET_OUTCOMES =
   "target_scope_exercise_suggestions_with_next_set_outcomes";
 const baseWorkoutProperties = (baseWorkoutSuggestions.result_schema as any)
   .properties;
-const baseRecommendation = baseWorkoutProperties.recommendations
-  .additionalProperties;
+const baseRecommendation =
+  baseWorkoutProperties.recommendations.additionalProperties;
 export const targetScopeWorkoutSuggestionsContract = {
   ...baseWorkoutSuggestions,
   result_schema: {
@@ -968,9 +968,10 @@ export const targetScopeExerciseSuggestionsWithNextSetOutcomesContract = {
   result_schema: {
     ...(targetScopeExerciseSuggestionsContract.result_schema as any),
     properties: {
-      ...(targetScopeExerciseSuggestionsContract.result_schema as any).properties,
-      next_set_outcomes: nextSetOutcomesContract.result_schema.properties
-        .next_set_outcomes,
+      ...(targetScopeExerciseSuggestionsContract.result_schema as any)
+        .properties,
+      next_set_outcomes:
+        nextSetOutcomesContract.result_schema.properties.next_set_outcomes,
     },
   },
 };

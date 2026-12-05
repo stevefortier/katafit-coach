@@ -54,7 +54,10 @@ function assertGuidance(system: string, scoped = false) {
 // working set now, never renewed as a next-session deferral.
 function assertProgression(system: string, scoped: boolean) {
   assert.match(system, /next eligible pending working set/);
-  assert.match(system, /propose the modest increase for the next eligible set now/);
+  assert.match(
+    system,
+    /propose the modest increase for the next eligible set now/,
+  );
   assert.match(
     system,
     /do not defer it by asking to repeat every set first and increase next session/,
@@ -91,10 +94,18 @@ function assertProgression(system: string, scoped: boolean) {
   ])
     assert.ok(system.includes(marker), marker);
   if (scoped) {
-    assert.ok(system.includes("target_scope value all_pending_working deliberately applies those scalar targets to every pending working set"));
+    assert.ok(
+      system.includes(
+        "target_scope value all_pending_working deliberately applies those scalar targets to every pending working set",
+      ),
+    );
     assert.ok(!system.includes("preserve explicit per-set actions"));
   } else {
-    assert.ok(system.includes("target_weight and target_reps apply only to the next pending working set; this result schema has no all-pending scope field"));
+    assert.ok(
+      system.includes(
+        "target_weight and target_reps apply only to the next pending working set; this result schema has no all-pending scope field",
+      ),
+    );
     assert.ok(!system.includes("target_scope value all_pending_working"));
   }
 }
@@ -183,11 +194,23 @@ test("workout start delivers fixed concise progression policy and preserves exac
 });
 
 test("legacy and negotiated task prompts describe only fields in the leased schema", async () => {
-  const { targetScopeWorkoutSuggestionsContract, TARGET_SCOPE_WORKOUT_SUGGESTIONS } = await import("../src/katafit/taskCatalog.js");
+  const {
+    targetScopeWorkoutSuggestionsContract,
+    TARGET_SCOPE_WORKOUT_SUGGESTIONS,
+  } = await import("../src/katafit/taskCatalog.js");
   const exercise = "c".repeat(24);
   const evidence = {
     timezone: "UTC",
-    observations: [{ label: "Exercise", text: JSON.stringify({ workout_exercise_id: exercise, name: "Press", sets: [] }) }],
+    observations: [
+      {
+        label: "Exercise",
+        text: JSON.stringify({
+          workout_exercise_id: exercise,
+          name: "Press",
+          sets: [],
+        }),
+      },
+    ],
     conversation: [],
   };
   for (const negotiated of [false, true]) {
@@ -195,16 +218,38 @@ test("legacy and negotiated task prompts describe only fields in the leased sche
       evidence,
       ...(negotiated
         ? {
-            resultExtensions: [{ name: TARGET_SCOPE_WORKOUT_SUGGESTIONS, kind: "workout_suggestions", result_schema: targetScopeWorkoutSuggestionsContract.result_schema }],
-            context: { result_schema: targetScopeWorkoutSuggestionsContract.result_schema },
+            resultExtensions: [
+              {
+                name: TARGET_SCOPE_WORKOUT_SUGGESTIONS,
+                kind: "workout_suggestions",
+                result_schema:
+                  targetScopeWorkoutSuggestionsContract.result_schema,
+              },
+            ],
+            context: {
+              result_schema:
+                targetScopeWorkoutSuggestionsContract.result_schema,
+            },
           }
         : {}),
     });
     const captures: string[] = [];
-    const worker = new Worker({ origin: fixture.origin, token: "synthetic-worker-credential", system: "Coach", complete: async (_input, _signal, system) => {
-      captures.push(system);
-      return JSON.stringify({ recommendations: { [exercise]: { summary: "Next set.", ...(negotiated ? { target_scope: "all_pending_working" } : {}) } } });
-    } });
+    const worker = new Worker({
+      origin: fixture.origin,
+      token: "synthetic-worker-credential",
+      system: "Coach",
+      complete: async (_input, _signal, system) => {
+        captures.push(system);
+        return JSON.stringify({
+          recommendations: {
+            [exercise]: {
+              summary: "Next set.",
+              ...(negotiated ? { target_scope: "all_pending_working" } : {}),
+            },
+          },
+        });
+      },
+    });
     try {
       fixture.enqueue("workout_suggestions");
       await worker.pollOnce();
