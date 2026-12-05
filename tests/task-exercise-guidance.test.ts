@@ -54,7 +54,7 @@ function assertGuidance(system: string) {
 // working set now, never renewed as a next-session deferral.
 function assertProgression(system: string) {
   assert.match(system, /next eligible pending working set/);
-  assert.match(system, /propose the modest increase for the pending sets now/);
+  assert.match(system, /propose the modest increase for the next eligible set now/);
   assert.match(
     system,
     /do not defer it by asking to repeat every set first and increase next session/,
@@ -86,6 +86,10 @@ function assertProgression(system: string) {
     "Progression is a judgment, not an automatic rule",
     "A conditional future number in prose is not a target",
     "prefer an added rep when no load increment is known",
+    "compare working sets by load and position, excluding warmups",
+    "target_weight and target_reps apply to the next pending working set when target_scope is omitted",
+    "target_scope value all_pending_working deliberately applies those scalar targets to every pending working set",
+    "After an earned load increase, rebuild reps at that new load",
   ])
     assert.ok(system.includes(marker), marker);
 }

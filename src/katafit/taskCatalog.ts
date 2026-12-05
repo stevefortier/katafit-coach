@@ -879,6 +879,49 @@ export const taskCatalog = {
 const baseExerciseSuggestions = taskCatalog.contracts.find(
   (c) => c.kind === "exercise_suggestions",
 )!;
+const baseWorkoutSuggestions = taskCatalog.contracts.find(
+  (c) => c.kind === "workout_suggestions",
+)!;
+const targetScopeProperty = { type: "string", enum: ["all_pending_working"] };
+export const TARGET_SCOPE_WORKOUT_SUGGESTIONS =
+  "target_scope_workout_suggestions";
+export const TARGET_SCOPE_EXERCISE_SUGGESTIONS =
+  "target_scope_exercise_suggestions";
+export const TARGET_SCOPE_EXERCISE_SUGGESTIONS_WITH_NEXT_SET_OUTCOMES =
+  "target_scope_exercise_suggestions_with_next_set_outcomes";
+const baseWorkoutProperties = (baseWorkoutSuggestions.result_schema as any)
+  .properties;
+const baseRecommendation = baseWorkoutProperties.recommendations
+  .additionalProperties;
+export const targetScopeWorkoutSuggestionsContract = {
+  ...baseWorkoutSuggestions,
+  result_schema: {
+    ...(baseWorkoutSuggestions.result_schema as any),
+    properties: {
+      ...baseWorkoutProperties,
+      recommendations: {
+        ...baseWorkoutProperties.recommendations,
+        additionalProperties: {
+          ...baseRecommendation,
+          properties: {
+            ...baseRecommendation.properties,
+            target_scope: targetScopeProperty,
+          },
+        },
+      },
+    },
+  },
+};
+export const targetScopeExerciseSuggestionsContract = {
+  ...baseExerciseSuggestions,
+  result_schema: {
+    ...(baseExerciseSuggestions.result_schema as any),
+    properties: {
+      ...(baseExerciseSuggestions.result_schema as any).properties,
+      target_scope: targetScopeProperty,
+    },
+  },
+};
 const reactionKeys = (baseExerciseSuggestions.result_schema as any).properties
   .reactions.items.properties.reaction;
 const preparedOutcome = {
@@ -916,6 +959,18 @@ export const nextSetOutcomesContract = {
           { type: "null" },
         ],
       },
+    },
+  },
+};
+export const targetScopeExerciseSuggestionsWithNextSetOutcomesContract = {
+  ...targetScopeExerciseSuggestionsContract,
+  kind: "exercise_suggestions",
+  result_schema: {
+    ...(targetScopeExerciseSuggestionsContract.result_schema as any),
+    properties: {
+      ...(targetScopeExerciseSuggestionsContract.result_schema as any).properties,
+      next_set_outcomes: nextSetOutcomesContract.result_schema.properties
+        .next_set_outcomes,
     },
   },
 };

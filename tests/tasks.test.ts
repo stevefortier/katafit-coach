@@ -1602,6 +1602,40 @@ test("the next set's outcomes are returned only when the backend offers that res
     }
   }
 });
+test("target_scope is negotiated as an exact additive variant for both suggestion task kinds", async () => {
+  const catalog = await import("../src/katafit/taskCatalog.js");
+  const cases = [
+    {
+      kind: "workout_suggestions",
+      name: catalog.TARGET_SCOPE_WORKOUT_SUGGESTIONS,
+      contract: catalog.targetScopeWorkoutSuggestionsContract,
+      result: { recommendations: { ["a".repeat(24)]: { summary: "Reset pending work.", target_scope: "all_pending_working" } } },
+    },
+    {
+      kind: "exercise_suggestions",
+      name: catalog.TARGET_SCOPE_EXERCISE_SUGGESTIONS,
+      contract: catalog.targetScopeExerciseSuggestionsContract,
+      result: { summary: "Reset pending work.", reply_worthwhile: false, reactions: [], target_scope: "all_pending_working" },
+    },
+  ] as const;
+  for (const item of cases) {
+    const f = await taskFixture({
+      resultExtensions: [{ name: item.name, kind: item.kind, result_schema: item.contract.result_schema }],
+      context: { result_schema: item.contract.result_schema },
+    });
+    const w = new Worker({ origin: f.origin, token: "worker-secret", system: "Coach", complete: async () => JSON.stringify(item.result) });
+    try {
+      f.enqueue(item.kind);
+      await w.pollOnce();
+      assert.deepEqual(f.calls.find(call => call.name === "coach_claim_task")?.args.result_extensions, [item.name]);
+      assert.equal(f.saved.length, 1);
+      assert.deepEqual(f.saved[0].result, item.result);
+    } finally {
+      await w.stop();
+      await f.close();
+    }
+  }
+});
 test("an automatic set reaction is generated in one turn with no tools; anything else keeps them", async () => {
   const { isQuickSetFeedback } = await import("../src/worker/runner.js");
   const exercise = (complete: boolean) => ({
