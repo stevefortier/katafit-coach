@@ -406,6 +406,14 @@ const MAX_FOLLOW_UPS = 10;
 const PRESENCE_HANDSHAKE_MS = 4000;
 const PRESENCE_CALL_MS = 2000;
 const PRESENCE_REPORT_MS = 6500;
+function resultSupportsTargetScope(kind: string, schema: any): boolean {
+  return kind === "workout_suggestions"
+    ? Boolean(schema?.properties?.recommendations?.additionalProperties?.properties?.target_scope)
+    : kind === "exercise_suggestions"
+      ? Boolean(schema?.properties?.target_scope)
+      : false;
+}
+
 export class Worker {
   private controller = new AbortController();
   private active?: Promise<void>;
@@ -2289,7 +2297,7 @@ export class Worker {
       // one model turn from the supplied evidence and recalled memory, with no
       // tools to call first.
       const quickFeedback = isQuickSetFeedback(task.kind, context.evidence);
-      const system =
+      let system =
         effectivePrompt(this.options.system, context.instructions, secrets) +
         formatSkillBodies(selectedSkills, "worker") +
         formatRecall(memory?.recalled ?? [], "worker") +
@@ -2328,6 +2336,18 @@ export class Worker {
         (task.kind === "workout_suggestions"
           ? '\nWorkout output: recommendations is an object keyed by the exact exercise IDs from the workout context, not an array or a single summary. Cover each exercise in that workout using its exact key (1 to 40 entries); never use the workout ID as an exercise key. Do not invent IDs, history, or evidence. Shape template only: {"recommendations":{"<exact exercise ID from context>":{"summary":"","target_weight":null}}}. Replace the placeholder with a context exercise ID; do not output the placeholder. Each entry requires summary (string, at most 1000 characters). Optional numeric targets must be JSON numbers within the schema bounds, or null when unknown; sets/reps/duration must be integers. Intensity is low, moderate, high, or null. Omit unsupported optional fields; no extra fields. Use evidence-grounded advice, not example claims or invented loads. Return the actual complete JSON object, at most 24000 UTF-8 bytes, not a description of it.'
           : "");
+      if (task.kind === "workout_suggestions" || task.kind === "exercise_suggestions") {
+        const scopeText =
+          "Scalar target_weight and target_reps apply to the next pending working set when target_scope is omitted. The optional target_scope value all_pending_working deliberately applies those scalar targets to every pending working set; preserve explicit per-set actions separately for independent row edits. A 9/10/9 plan therefore stays 9/10/9 by default and can intentionally become 10/10/10 only with the scoped result or explicit rows.";
+        const scopedText =
+          "Scalar target_weight and target_reps apply to the next pending working set when target_scope is omitted. The optional target_scope value all_pending_working deliberately applies those scalar targets to every pending working set. A 9/10/9 plan therefore stays 9/10/9 by default and can intentionally become 10/10/10 only with that scoped result.";
+        const legacyText =
+          "Scalar target_weight and target_reps apply only to the next pending working set; this result schema has no all-pending scope field.";
+        system = system.replace(
+          scopeText,
+          resultSupportsTargetScope(task.kind, context.result_schema) ? scopedText : legacyText,
+        );
+      }
       assembled();
       let repairHint = "";
       let result: any;
