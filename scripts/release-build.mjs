@@ -4,6 +4,7 @@ import { resolve, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { createWriteStream } from "node:fs";
+import { readNativeArchive } from "../dist/release/native-identity.js";
 import { parseManifest } from "../dist/release/manifest.js";
 import { fileDigest } from "../dist/release/provision.js";
 const git=(...args)=>execFileSync("git",args,{encoding:"utf8"}).trim();
@@ -26,6 +27,8 @@ const ended=new Promise((resolve,reject)=>{child.once("error",reject);child.once
 try {await Promise.all([pipeline(child.stdout,createGzip({level:6}),createWriteStream(join(out,native),{flags:"wx",mode:0o600})),ended]);} catch(e) {child.kill("SIGTERM"); throw e;}
 const artifacts=[]; for(const name of [app,native]) artifacts.push({name,...await fileDigest(join(out,name),name===app?64*1024**2:2*1024**3)});
 const manifest=parseManifest({version:1,repository:"stevefortier/katafit-coach",revision:sha,fingerprint:build.fingerprint,platform:"linux/amd64",image,protocol:2,launcher:"manual-only-ready-releases-1",node:"26.10.0",artifacts});
+// Reject producer/store drift before emitting a manifest for attestation.
+await readNativeArchive(join(out,native),manifest);
 await writeFile(join(out,"manifest.json"),JSON.stringify(manifest)+"\n",{flag:"wx",mode:0o600});
 for(const name of [app,native,"manifest.json"]) {const f=await open(join(out,name),"r");try{await f.sync();}finally{await f.close();}}
 console.log(JSON.stringify(manifest));
