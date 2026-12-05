@@ -130,7 +130,7 @@ const server = createServer(async (req, res) => {
           v = { requests: [request] };
           break;
         case "coach_claim_request":
-          assert.equal(a.lease_seconds, 120);
+          assert.equal(a.lease_seconds, 300);
           request = {
             ...request,
             status: "claimed",

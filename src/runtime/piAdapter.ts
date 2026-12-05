@@ -242,6 +242,8 @@ export interface InferenceBudget {
   /** Host-only observed boundaries; callbacks never alter inference. */
   onPreparationStart?: () => void;
   onProviderDispatch?: () => void;
+  /** One provider request was answered in full (a completed model turn). */
+  onProviderTurn?: () => void;
 
   deadlineAt?: number;
   /** Content-free Worker task-attempt binding for gateway receipts only. */
@@ -554,6 +556,9 @@ export async function complete(
                   controller.enqueue(chunk);
                 },
                 flush() {
+                  try {
+                    budget.onProviderTurn?.();
+                  } catch {}
                   providerMs = Math.round(performance.now() - callStarted);
                   recentHighLatencyMs = Math.max(
                     recentHighLatencyMs,

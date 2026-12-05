@@ -353,7 +353,7 @@ try {
   assert.ok(
     receipt.tool_calls
       .filter((c) => c.name === "coach_claim_request")
-      .every((c) => c.lease_seconds === 120),
+      .every((c) => c.lease_seconds === 300),
   );
   receipt.maximum_concurrent_inference = maximumActive;
   receipt.success = true;
